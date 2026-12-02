@@ -1,7 +1,3 @@
-from collections.abc import AsyncGenerator
-
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from .session import AsyncSessionLocal
 
 
