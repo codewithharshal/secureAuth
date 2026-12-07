@@ -392,6 +392,17 @@ wheels = [
 ]
 
 [[package]]
+name = "dotenv"
+version = "0.9.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "python-dotenv" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b2/b7/545d2c10c1fc15e48653c91efde329a790f2eecfbbf2bd16003b5db2bab0/dotenv-0.9.9-py2.py3-none-any.whl", hash = "sha256:29cf74a087b31dafdb5a446b6d7e11cbce8ed2741540e2339c69fbef92c94ce9", size = 1892, upload-time = "2025-02-19T22:15:01.647Z" },
+]
+
+[[package]]
 name = "email-validator"
 version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1307,6 +1318,19 @@ wheels = [
 ]
 
 [[package]]
+name = "resend"
+version = "2.56.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "requests" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/43/86/0378509f979ecf2b007e3a4325933c495ac8dbb87d48f5e8d080ff8c5be0/resend-2.56.3.tar.gz", hash = "sha256:e375adce858a5aefaa45403343dc6e162f678172acb0d3c05901e4a08b732333", size = 89222, upload-time = "2026-12-03T21:13:25.578Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/0f/deded9395dd65166cc3fc06d63c3fbe7459def6720913a691cbc6afaf276/resend-2.56.3-py3-none-any.whl", hash = "sha256:2f7d75c1c9b61a8daae9a82bfbcc9bf4551e95f61d92c4336e791f5b08d970db", size = 130069, upload-time = "2026-12-03T21:13:24.299Z" },
+]
+
+[[package]]
 name = "rich"
 version = "15.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1413,6 +1437,7 @@ dependencies = [
     { name = "aiomysql" },
     { name = "alembic" },
     { name = "cryptography" },
+    { name = "dotenv" },
     { name = "email-validator" },
     { name = "fastapi", extra = ["standard"] },
     { name = "httpx" },
@@ -1421,6 +1446,7 @@ dependencies = [
     { name = "pyjwt" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "resend" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 
@@ -1429,6 +1455,7 @@ requires-dist = [
     { name = "aiomysql", specifier = ">=0.3.2" },
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "cryptography", specifier = ">=51.0.0" },
+    { name = "dotenv", specifier = ">=0.9.9" },
     { name = "email-validator", specifier = ">=2.4.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.165.0" },
     { name = "httpx", specifier = ">=0.29.0" },
@@ -1437,6 +1464,7 @@ requires-dist = [
     { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
+    { name = "resend", specifier = ">=2.56.3" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.9" },
 ]
 
