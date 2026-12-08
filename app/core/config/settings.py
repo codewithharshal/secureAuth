@@ -2,7 +2,7 @@ from dotenv import load_dotenv
 from dataclasses import dataclass
 import os
 
-load_dotenv("./env.dev")
+load_dotenv(".env.dev")
 
 @dataclass(frozen=True)
 class Setting:

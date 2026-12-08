@@ -2,9 +2,9 @@ from fastapi import APIRouter, Depends, status, HTTPException,Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database.dependencies import get_db
-from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest
+from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest, ResendVerificationRequest
 
-from sqlalchemy import select
+from sqlalchemy import select, func, update
 from app.models.users import User
 from app.models.roles import Role
 
@@ -63,6 +63,7 @@ async def register(payload: UserRegister, db: AsyncSession = Depends(get_db)):
         user_id=new_user.id,
         token_hash=hash_token(raw_token),
         expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        is_resend=False,
     )
 
     db.add(verification_token)
@@ -77,6 +78,7 @@ async def register(payload: UserRegister, db: AsyncSession = Depends(get_db)):
         recipient_email=new_user.email,
         verification_link=verification_link,
     )
+
 
     try:
         await db.commit()
@@ -107,7 +109,7 @@ async def register(payload: UserRegister, db: AsyncSession = Depends(get_db)):
 async def verify_email(token:str = Query(...), db: AsyncSession = Depends(get_db)):
     token_hash = hash_token(token)
 
-    result = await db.execute(select(EmailVerificationToken).where(EmailVerificationToken.token_hash == token_hash))
+    result = await db.execute(select(EmailVerificationToken).where(EmailVerificationToken.token_hash == token_hash).with_for_update())
 
     verification_token = result.scalar_one_or_none()
 
@@ -139,7 +141,6 @@ async def verify_email(token:str = Query(...), db: AsyncSession = Depends(get_db
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-
     user.email_verified_at = now # type: ignore
     verification_token.used_at = now
 
@@ -158,13 +159,18 @@ async def forgot_password(payload:ForgotPasswordRequest, db: AsyncSession = Depe
 
     user = result.scalar_one_or_none()
 
-    if user is not None:
-        raw_token = generate_raw_token()
+    if user is None:
+        return {
+            "message": "If the email exists, a password reset link has been sent."
+    }
 
-        reset_token = PasswordResetToken(
-            user_id=user.id,
-            token_hash=hash_token(raw_token),
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+    
+    raw_token = generate_raw_token()
+
+    reset_token = PasswordResetToken(
+        user_id=user.id,
+        token_hash=hash_token(raw_token),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
         )
 
     db.add(reset_token)
@@ -236,3 +242,73 @@ async def reset_password(payload:ResetPasswordRequest, db: AsyncSession = Depend
         "message":"password reset successfully"
     }
     
+@router.post("/resend-verification")
+async def resend_verification(payload:ResendVerificationRequest, db: AsyncSession = Depends(get_db)):
+
+    email = str(payload.email).strip().lower()
+    now = datetime.now(timezone.utc)
+    one_hour_ago = now - timedelta(hours=1)
+
+    result = await db.execute(select(User).where(User.email == email).with_for_update())
+
+    user = result.scalar_one_or_none()
+
+    if user is None or user.email_verified_at is not None:
+        return {
+            "message":"If the account exists, a verification email has been sent."
+        }
+
+    latest_result = await db.execute(
+        select(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id, EmailVerificationToken.is_resend.is_(True),).order_by(EmailVerificationToken.created_at.desc()).limit(1)
+    )
+
+    latest_resend = latest_result.scalar_one_or_none()
+
+    if latest_resend:
+        latest_created = latest_resend.created_at
+        if latest_created.tzinfo is None:
+            latest_created = latest_created.replace(tzinfo=timezone.utc)
+
+        retry_after = 59 - int((now - latest_created).total_seconds())
+
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Please wait {retry_after} seconds before requesting another email",
+                headers={"Retry-After": str(retry_after)}
+            )
+
+
+    count_result = await db.execute(select(func.count(EmailVerificationToken.id)).where(EmailVerificationToken.user_id == user.id, EmailVerificationToken.is_resend.is_(True),EmailVerificationToken.created_at >= one_hour_ago,))
+
+    resend_count = count_result.scalar_one()
+
+    if resend_count >= 5:
+        raise HTTPException(
+            status_code=429,
+            detail="Maximum resend request reached. Try again later"
+        )
+
+    await db.execute(update(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id, EmailVerificationToken.used_at.is_(None), EmailVerificationToken.revoked_at.is_(None)).values(revoked_at=now))
+
+    raw_token = generate_raw_token()
+
+    verification_token = EmailVerificationToken(user_id=user.id, token_hash=hash_token(raw_token), expires_at=now + timedelta(minutes=15), is_resend=True)
+
+    db.add(verification_token)
+    await db.commit()
+
+    verification_link = (
+        "http://localhost:8000/api/v1/auth/verify-email"
+        f"?token={raw_token}"
+    )
+
+    await send_verification_email(
+        recipient_email=user.email,
+        verification_link=verification_link,
+    )
+
+    return {
+        "message":"If the account exists, a verification email has been sent."
+    }
+
