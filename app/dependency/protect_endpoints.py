@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 import jwt
@@ -13,10 +15,15 @@ oauth2_schema = OAuth2PasswordBearer(
     tokenUrl="/api/v1/auth/login"
 )
 
-async def get_current_user(
-        token: str = Depends(oauth2_schema),
-        db: AsyncSession = Depends(get_db),
-) -> User:
+def _credentials_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate":"Bearer"},
+    )
+
+
+def _decode_access_token(token: str) -> tuple[int, str]:
     credentials_error = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -44,24 +51,52 @@ async def get_current_user(
     except (InvalidTokenError, ValueError, TypeError):
         raise credentials_error
 
-    result = await db.execute(select(User).where(User.id == user_id))
+    return user_id, session_id
+
+
+async def get_current_session(
+        token: str = Depends(oauth2_schema),
+        db: AsyncSession = Depends(get_db),
+) -> UserSession:
+    user_id, session_id = _decode_access_token(token)
+
+    result = await db.execute(
+        select(UserSession).where(
+            UserSession.id == session_id,
+            UserSession.user_id == user_id,
+            UserSession.revoked_at.is_(None),
+        )
+    )
+    session = result.scalar_one_or_none()
+
+    if session is None:
+        raise _credentials_error()
+
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if expires_at <= datetime.now(timezone.utc):
+        raise _credentials_error()
+
+    user_result = await db.execute(select(User).where(User.id == user_id))
+    user = user_result.scalar_one_or_none()
+
+    if user is None or not user.is_Active:
+        raise _credentials_error()
+
+    return session
+
+
+async def get_current_user(
+        current_session: UserSession = Depends(get_current_session),
+        db: AsyncSession = Depends(get_db),
+) -> User:
+    result = await db.execute(select(User).where(User.id == current_session.user_id))
 
     user = result.scalar_one_or_none()
 
     if user is None or not user.is_Active:
-        raise credentials_error
-
-    session_result = await db.execute(
-        select(UserSession).where(
-            UserSession.id == session_id,
-            UserSession.user_id == user.id,
-            UserSession.revoked_at.is_(None),
-        )
-    )
-
-    session = session_result.scalar_one_or_none()
-
-    if session is None:
-        raise credentials_error
+        raise _credentials_error()
 
     return user

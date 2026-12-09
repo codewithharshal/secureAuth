@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, status, HTTPException,Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database.dependencies import get_db
-from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest, ResendVerificationRequest, LoginRequest,  TokenResponse, RefreshTokenRequest
+from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest, ResendVerificationRequest, LoginRequest,  TokenResponse, RefreshTokenRequest, SessionResponse
 
 from sqlalchemy import select, func, update
 from app.models.users import User
@@ -20,7 +20,7 @@ from app.models.emailVerification_token import EmailVerificationToken
 from app.models.passwordReset_token import PasswordResetToken
 from app.utils.email import send_verification_email, send_password_reset_email
 from app.core.config.settings import setting
-from app.dependency.protect_endpoints import get_current_user
+from app.dependency.protect_endpoints import get_current_user, get_current_session
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -469,20 +469,133 @@ async def logout(
             detail="Invalid session",
         )
 
-    user_session.revoked_at = now
+    await _revoke_session(db, user_session, now)
 
+    await db.commit()
+
+    return {"message": "Logged out successfully"}
+
+
+async def _revoke_session(
+    db: AsyncSession,
+    user_session: UserSession,
+    revoked_at: datetime,
+) -> None:
+    user_session.revoked_at = revoked_at
     await db.execute(
         update(RefreshToken)
         .where(
             RefreshToken.session_id == user_session.id,
             RefreshToken.revoked_at.is_(None),
         )
-        .values(revoked_at=now)
+        .values(revoked_at=revoked_at)
     )
 
+
+@router.get("/sessions", response_model=list[SessionResponse])
+async def list_sessions(
+    current_user: User = Depends(get_current_user),
+    current_session: UserSession = Depends(get_current_session),
+    db: AsyncSession = Depends(get_db),
+):
+    """List the user's active sessions, newest first."""
+    result = await db.execute(
+        select(UserSession)
+        .where(
+            UserSession.user_id == current_user.id,
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > datetime.now(timezone.utc),
+        )
+        .order_by(UserSession.last_used_at.desc())
+    )
+
+    return [
+        SessionResponse(
+            session_id=session.id,
+            user_agent=session.user_agent,
+            created_at=session.created_at,
+            last_used_at=session.last_used_at,
+            expires_at=session.expires_at,
+            is_current=session.id == current_session.id,
+        )
+        for session in result.scalars().all()
+    ]
+
+
+@router.delete("/sessions/{session_id}")
+async def revoke_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke one session belonging to the authenticated user."""
+    result = await db.execute(
+        select(UserSession)
+        .where(
+            UserSession.id == session_id,
+            UserSession.user_id == current_user.id,
+        )
+        .with_for_update()
+    )
+    user_session = result.scalar_one_or_none()
+
+    if user_session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    await _revoke_session(db, user_session, datetime.now(timezone.utc))
     await db.commit()
 
-    return {"message": "Logged out successfully"}
+    return {"message": "Session revoked successfully", "session_id": session_id}
+
+
+@router.post("/sessions/revoke-others")
+async def revoke_other_sessions(
+    current_user: User = Depends(get_current_user),
+    current_session: UserSession = Depends(get_current_session),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke every active session except the one used for this request."""
+    result = await db.execute(
+        select(UserSession)
+        .where(
+            UserSession.user_id == current_user.id,
+            UserSession.id != current_session.id,
+            UserSession.revoked_at.is_(None),
+        )
+        .with_for_update()
+    )
+    sessions = result.scalars().all()
+    now = datetime.now(timezone.utc)
+
+    for user_session in sessions:
+        await _revoke_session(db, user_session, now)
+
+    await db.commit()
+    return {"message": "Other sessions revoked successfully", "revoked_count": len(sessions)}
+
+
+@router.post("/sessions/revoke-all")
+async def revoke_all_sessions(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke every active session and its refresh tokens for this user."""
+    result = await db.execute(
+        select(UserSession)
+        .where(
+            UserSession.user_id == current_user.id,
+            UserSession.revoked_at.is_(None),
+        )
+        .with_for_update()
+    )
+    sessions = result.scalars().all()
+    now = datetime.now(timezone.utc)
+
+    for user_session in sessions:
+        await _revoke_session(db, user_session, now)
+
+    await db.commit()
+    return {"message": "All sessions revoked successfully", "revoked_count": len(sessions)}
 
 @router.post(
     "/refresh",
