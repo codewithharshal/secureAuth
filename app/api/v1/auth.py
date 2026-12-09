@@ -1,23 +1,26 @@
-from fastapi import APIRouter, Depends, status, HTTPException,Query
+from fastapi import APIRouter, Depends, status, HTTPException,Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database.dependencies import get_db
-from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest, ResendVerificationRequest
+from app.validations.users import UserRegister, ForgotPasswordRequest, ResetPasswordRequest, ResendVerificationRequest, LoginRequest,  TokenResponse, RefreshTokenRequest
 
 from sqlalchemy import select, func, update
 from app.models.users import User
 from app.models.roles import Role
+from app.models.user_sessions import UserSession
+from app.models.referesh_token import RefreshToken
 
 from sqlalchemy.exc import IntegrityError
-from app.core.security.hashed import hash_password
+from app.core.security.hashed import hash_password, verify_password
 
 from app.responses.success_response import success_reponse
 from datetime import datetime, timedelta, timezone
-from app.core.security.tokens import generate_raw_token, hash_token
+from app.core.security.tokens import generate_raw_token, hash_token, create_acces_token
 from app.models.emailVerification_token import EmailVerificationToken
 from app.models.passwordReset_token import PasswordResetToken
 from app.utils.email import send_verification_email, send_password_reset_email
-
+from app.core.config.settings import setting
+from app.dependency.protect_endpoints import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -311,4 +314,273 @@ async def resend_verification(payload:ResendVerificationRequest, db: AsyncSessio
     return {
         "message":"If the account exists, a verification email has been sent."
     }
+
+
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    # 1. Normalize the email
+    normalized_email = str(payload.email).strip().lower()
+
+    # 2. Find the user
+    result = await db.execute(
+        select(User).where(User.email == normalized_email)
+    )
+
+    user = result.scalar_one_or_none()
+
+    # 3. Check user and password
+    if user is None or not verify_password(
+        payload.password,
+        user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # 4. Check whether the account is active
+    if not user.is_Active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is inactive",
+        )
+
+    # 5. Check whether the email is verified
+    if user.email_verified_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email address is not verified",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    # 6. Create an authentication session
+    #
+    # The raw value is never stored. Only its SHA-256 hash is used
+    # as the session ID.
+    raw_session_id = generate_raw_token()
+    session_id = hash_token(raw_session_id)
+
+    session_expires_at = now + timedelta(
+        days=setting.refresh_token_days
+    )
+
+    user_session = UserSession(
+        id=session_id,
+        user_id=user.id,
+        created_at=now,
+        last_used_at=now,
+        expires_at=session_expires_at,
+        user_agent=request.headers.get("user-agent"),
+    )
+
+    db.add(user_session)
+
+    # 7. Generate the access token
+    access_token, expires_in = create_acces_token(
+        user_id=user.id,
+        session_id=session_id,
+    )
+
+    # 8. Generate the refresh token
+    raw_refresh_token = generate_raw_token()
+
+    # 9. Save only the refresh-token hash
+    refresh_token = RefreshToken(
+        session_id=session_id,
+        token_hash=hash_token(raw_refresh_token),
+        expires_at=session_expires_at,
+    )
+
+    db.add(refresh_token)
+
+    await db.commit()
+
+    # 10. Return token information
+    return TokenResponse(
+        token_type="bearer",
+        access_token=access_token,
+        refresh_token=raw_refresh_token,
+        expires_at=expires_in,
+        session_id=session_id,
+    )
+
+
+
+@router.get("/me")
+async def get_me(
+    current_user: User = Depends(get_current_user),
+):
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "full_name": current_user.full_name,
+    }
+
+@router.post(
+    "/refresh",
+    response_model=TokenResponse,
+)
+async def refresh_access_token(
+    payload: RefreshTokenRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+
+    token_hash = hash_token(payload.refresh_token)
+
+    # Lock the token row so two concurrent requests cannot rotate
+    # the same refresh token at the same time.
+    result = await db.execute(
+        select(RefreshToken)
+        .where(RefreshToken.token_hash == token_hash)
+        .with_for_update()
+    )
+
+    old_token = result.scalar_one_or_none()
+
+    if old_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+        )
+
+    # Find and lock the associated session.
+    session_result = await db.execute(
+        select(UserSession)
+        .where(UserSession.id == old_token.session_id)
+        .with_for_update()
+    )
+
+    user_session = session_result.scalar_one_or_none()
+
+    if user_session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid session",
+        )
+
+    # A used, revoked, or replaced token is being reused.
+    token_was_reused = (
+        old_token.used_at is not None
+        or old_token.revoked_at is not None
+        or old_token.replaced_by_id is not None
+    )
+
+    if token_was_reused:
+        # Reuse is serious: revoke the complete session.
+        user_session.revoked_at = now
+
+        await db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.session_id == user_session.id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+
+        await db.commit()
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token reuse detected",
+        )
+
+    # Normalize a database datetime if the driver returns it as naive.
+    token_expires_at = old_token.expires_at
+
+    if token_expires_at.tzinfo is None:
+        token_expires_at = token_expires_at.replace(
+            tzinfo=timezone.utc
+        )
+
+    if token_expires_at <= now:
+        old_token.revoked_at = now
+        await db.commit()
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token expired",
+        )
+
+    # Check that the session itself is still valid.
+    session_expires_at = user_session.expires_at
+
+    if session_expires_at.tzinfo is None:
+        session_expires_at = session_expires_at.replace(
+            tzinfo=timezone.utc
+        )
+
+    if (
+        user_session.revoked_at is not None
+        or session_expires_at <= now
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or revoked",
+        )
+
+    # Load the user.
+    user_result = await db.execute(
+        select(User).where(User.id == user_session.user_id)
+    )
+
+    user = user_result.scalar_one_or_none()
+
+    if user is None or not user.is_Active:
+        user_session.revoked_at = now
+        await db.commit()
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account is inactive",
+        )
+
+    # Mark the old refresh token as consumed.
+    old_token.used_at = now
+
+    # Generate a completely new refresh token.
+    raw_new_refresh_token = generate_raw_token()
+
+    new_token = RefreshToken(
+        session_id=user_session.id,
+        token_hash=hash_token(raw_new_refresh_token),
+        expires_at=user_session.expires_at,
+    )
+
+    db.add(new_token)
+
+    # The new token needs an ID before linking the old token to it.
+    await db.flush()
+
+    # Link old token -> replacement token.
+    old_token.replaced_by_id = new_token.id
+
+    user_session.last_used_at = now
+
+    # Create a new short-lived access token.
+    access_token, expires_in = create_acces_token(
+        user_id=user.id,
+        session_id=user_session.id,
+    )
+
+    await db.commit()
+
+    return TokenResponse(
+        token_type="bearer",
+        access_token=access_token,
+        refresh_token=raw_new_refresh_token,
+        expires_at=expires_in,
+        session_id=user_session.id,
+    )
 

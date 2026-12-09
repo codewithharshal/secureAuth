@@ -39,3 +39,24 @@ class ResetPasswordRequest(BaseModel):
 
 class ResendVerificationRequest(BaseModel):
     email: EmailStr
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, values: str) -> str:
+        if values.strip() != values:
+            raise ValueError("Password must not be empty")
+        return values
+
+class TokenResponse(BaseModel):
+    token_type:str
+    access_token:str
+    refresh_token:str
+    expires_at:int
+    session_id:str
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(min_length=20)
