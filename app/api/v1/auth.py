@@ -426,6 +426,64 @@ async def get_me(
         "full_name": current_user.full_name,
     }
 
+
+@router.post("/logout")
+async def logout(
+    payload: RefreshTokenRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke the session represented by the supplied refresh token.
+
+    The access token authenticates the caller, while the refresh token
+    identifies the one device/session to log out. All refresh tokens for that
+    session are revoked, so a token from the logged-out device cannot be used
+    again. Other sessions belonging to the user remain active.
+    """
+    now = datetime.now(timezone.utc)
+    token_hash = hash_token(payload.refresh_token)
+
+    result = await db.execute(
+        select(RefreshToken)
+        .where(RefreshToken.token_hash == token_hash)
+        .with_for_update()
+    )
+    refresh_token = result.scalar_one_or_none()
+
+    if refresh_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+        )
+
+    session_result = await db.execute(
+        select(UserSession)
+        .where(UserSession.id == refresh_token.session_id)
+        .with_for_update()
+    )
+    user_session = session_result.scalar_one_or_none()
+
+    if user_session is None or user_session.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid session",
+        )
+
+    user_session.revoked_at = now
+
+    await db.execute(
+        update(RefreshToken)
+        .where(
+            RefreshToken.session_id == user_session.id,
+            RefreshToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+
+    await db.commit()
+
+    return {"message": "Logged out successfully"}
+
 @router.post(
     "/refresh",
     response_model=TokenResponse,
