@@ -1,8 +1,9 @@
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from app.core.config.settings import setting
 
 engine = create_async_engine(
-    "mysql+aiomysql://root:admin123@localhost:3306/secureAuth",
-    echo=True,
+    setting.database_url,
+    echo=False,
     pool_size=10,
     max_overflow=20,
     pool_pre_ping=True,

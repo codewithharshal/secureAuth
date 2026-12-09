@@ -1,17 +1,23 @@
+import logging
+
+
+logger = logging.getLogger(__name__)
+
+
 async def send_verification_email(
     recipient_email: str,
     verification_link: str,
 ) -> None:
-    print("Verification email recipient:", recipient_email)
-    print("Verification link:", verification_link)
+    # Never log the link: it contains a bearer token.
+    logger.info("Verification email requested for %s", recipient_email)
 
 
 async def send_password_reset_email(
     recipient_email: str,
     reset_link: str,
 ) -> None:
-    print("Password reset recipient:", recipient_email)
-    print("Password reset link:", reset_link)
+    # Never log the link: it contains a bearer token.
+    logger.info("Password reset email requested for %s", recipient_email)
 
 
 '''

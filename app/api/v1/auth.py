@@ -10,12 +10,12 @@ from app.models.roles import Role
 from app.models.user_sessions import UserSession
 from app.models.referesh_token import RefreshToken
 
-from sqlalchemy.exc import IntegrityError
-from app.core.security.hashed import hash_password, verify_password
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from app.core.security.hashed import DUMMY_PASSWORD_HASH, hash_password, verify_password
 
 from app.responses.success_response import success_reponse
 from datetime import datetime, timedelta, timezone
-from app.core.security.tokens import generate_raw_token, hash_token, create_acces_token
+from app.core.security.tokens import generate_raw_token, hash_token, create_acces_token, refresh_token_is_reused
 from app.models.emailVerification_token import EmailVerificationToken
 from app.models.passwordReset_token import PasswordResetToken
 from app.utils.email import send_verification_email, send_password_reset_email
@@ -235,11 +235,22 @@ async def reset_password(payload:ResetPasswordRequest, db: AsyncSession = Depend
     user.password_change_at = datetime.now(timezone.utc) # type: ignore
     reset_token.used_at = datetime.now(timezone.utc)
 
+    session_result = await db.execute(
+        select(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .with_for_update()
+    )
+    for user_session in session_result.scalars().all():
+        await _revoke_session(db, user_session, now)
+
     try:
         await db.commit()
-
-    except:
+    except SQLAlchemyError:
         await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to reset password",
+        )
 
     return {
         "message":"password reset successfully"
@@ -337,10 +348,9 @@ async def login(
     user = result.scalar_one_or_none()
 
     # 3. Check user and password
-    if user is None or not verify_password(
-        payload.password,
-        user.password_hash,
-    ):
+    password_hash_to_check = user.password_hash if user else DUMMY_PASSWORD_HASH
+
+    if not verify_password(payload.password, password_hash_to_check):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -641,11 +651,7 @@ async def refresh_access_token(
         )
 
     # A used, revoked, or replaced token is being reused.
-    token_was_reused = (
-        old_token.used_at is not None
-        or old_token.revoked_at is not None
-        or old_token.replaced_by_id is not None
-    )
+    token_was_reused = refresh_token_is_reused(old_token)
 
     if token_was_reused:
         # Reuse is serious: revoke the complete session.

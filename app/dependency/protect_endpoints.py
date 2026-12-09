@@ -34,7 +34,10 @@ def _decode_access_token(token: str) -> tuple[int, str]:
         payload = jwt.decode(
             token,
             setting.jwt_secret,
-            algorithms=[setting.jwt_algorithm]
+            algorithms=[setting.jwt_algorithm],
+            issuer=setting.jwt_issuer,
+            audience=setting.jwt_audience,
+            options={"require": ["sub", "sid", "type", "iss", "aud", "iat", "exp"]},
         )
 
         if payload.get("type") != "access":
